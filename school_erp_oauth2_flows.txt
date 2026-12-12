@@ -1,0 +1,198 @@
+SCHOOL ERP - OAUTH 2.0 FLOWS WITH MICROSOFT ENTRA ID
+====================================================
+
+Example applications:
+- School ERP Frontend: browser-based OAuth client
+- School ERP API: Spring Boot resource server
+- School ERP Sync Service: machine-to-machine OAuth client
+
+All IDs, tokens, and codes below are illustrative placeholders.
+
+
+1. AUTHORIZATION CODE FLOW WITH PKCE (FRONTEND + USER)
+-----------------------------------------------------
+
+Step 1: Frontend requests an authorization code
+
+The frontend redirects Raj's browser to Microsoft Entra ID:
+
+GET https://login.microsoftonline.com/{tenant-id}/oauth2/v2.0/authorize
+
+Parameters (URL-encoded in an actual request):
+  client_id=FRONTEND_CLIENT_ID
+  response_type=code
+  scope=openid profile api://BACKEND_CLIENT_ID/SchoolERP.Access
+  redirect_uri=https://school.example.com/callback
+  state=RANDOM_STATE
+  code_challenge=PKCE_CHALLENGE
+  code_challenge_method=S256
+
+The frontend requests the delegated API scope at this stage.
+
+Step 2: User authenticates
+
+Raj signs in at Microsoft Entra ID. Entra checks authentication,
+application access, requested permissions, and any required consent.
+
+Step 3: Entra returns the authorization code
+
+HTTP/1.1 302 Found
+Location: https://school.example.com/callback?code=ABC123&state=RANDOM_STATE
+
+The frontend validates state and receives the short-lived, single-use
+code ABC123. Entra associates it with Raj, the client, permissions,
+redirect URI, and PKCE challenge.
+
+Step 4: Frontend exchanges code for tokens
+
+POST https://login.microsoftonline.com/{tenant-id}/oauth2/v2.0/token
+Content-Type: application/x-www-form-urlencoded
+
+Body:
+  grant_type=authorization_code
+  client_id=FRONTEND_CLIENT_ID
+  code=ABC123
+  redirect_uri=https://school.example.com/callback
+  code_verifier=ORIGINAL_PKCE_VERIFIER
+
+No username, password, or previous access token is sent.
+
+Step 5: Entra validates and returns tokens
+
+Example response:
+{
+  "access_token": "eyJhbGciOi...",
+  "id_token": "eyJhbGciOi...",
+  "token_type": "Bearer",
+  "expires_in": 3600
+}
+
+Illustrative decoded access token (JWT):
+{
+  "aud": "BACKEND_CLIENT_ID",
+  "azp": "FRONTEND_CLIENT_ID",
+  "oid": "RAJ_USER_OBJECT_ID",
+  "scp": "SchoolERP.Access",
+  "roles": ["Teacher"]
+}
+
+- aud: the School ERP API
+- azp: the frontend OAuth client
+- oid: Raj's user object ID
+- scp: delegated permission granted to the client for this API
+- roles: Raj's assigned API app roles, if configured
+
+Step 6: Frontend calls Spring Boot API
+
+GET https://api.school.example.com/api/students
+Authorization: Bearer ACCESS_TOKEN
+
+Step 7: Spring Security validates and authorizes
+
+Spring Boot validates signature, issuer, audience, and expiry, then
+maps claims into authorities:
+  scp   -> SCOPE_SchoolERP.Access
+  roles -> ROLE_Teacher
+
+It checks required authorities and business access rules.
+
+
+2. CLIENT CREDENTIALS FLOW (SYNC SERVICE, NO USER)
+-------------------------------------------------
+
+Step 1: Register and grant application permission in Entra
+
+The School ERP API defines an app role named Student.Sync with
+Allowed member types = Applications. The School ERP Sync Service
+is granted that application permission and administrator consent.
+
+Step 2: Sync Service requests an access token directly
+
+POST https://login.microsoftonline.com/{tenant-id}/oauth2/v2.0/token
+Content-Type: application/x-www-form-urlencoded
+
+Body:
+  grant_type=client_credentials
+  client_id=SYNC_SERVICE_CLIENT_ID
+  client_secret=SYNC_SERVICE_CLIENT_SECRET
+  scope=api://BACKEND_CLIENT_ID/.default
+
+The service authenticates as itself. There is no browser redirect,
+user login, authorization code, or PKCE step. In production, prefer
+secure credentials such as a certificate or federated credential where
+supported, rather than a long-lived shared secret.
+
+Step 3: Entra validates the client and its permission grants
+
+Entra verifies the client's credentials, identifies the requested API
+from the .default resource scope, and evaluates granted application
+permissions. It does not use delegated user scopes here.
+
+Step 4: Entra returns an access token
+
+Example response:
+{
+  "access_token": "eyJhbGciOi...",
+  "token_type": "Bearer",
+  "expires_in": 3600
+}
+
+Illustrative decoded app-only access token (JWT):
+{
+  "aud": "BACKEND_CLIENT_ID",
+  "azp": "SYNC_SERVICE_CLIENT_ID",
+  "oid": "SYNC_SERVICE_PRINCIPAL_OBJECT_ID",
+  "idtyp": "app",
+  "roles": ["Student.Sync"]
+}
+
+- aud: the School ERP API
+- azp: the Sync Service OAuth client
+- oid: the Sync Service's service principal object ID
+- idtyp: app-only token marker, when configured to be emitted
+- roles: application permissions granted to the Sync Service
+- scp: absent; there is no delegated user permission
+
+Step 5: Sync Service calls Spring Boot API
+
+POST https://api.school.example.com/api/students/sync
+Authorization: Bearer ACCESS_TOKEN
+
+Step 6: Spring Security validates and authorizes
+
+Spring Boot validates signature, issuer, audience, and expiry, then
+safely identifies the token as app-only and maps:
+  roles -> APP_Student.Sync
+
+It checks hasAuthority('APP_Student.Sync') and any additional
+approved-client restrictions. It must not treat app roles as user roles.
+
+
+3. QUICK COMPARISON
+-------------------
+
+Authorization Code + PKCE:
+  User present?          Yes (Raj)
+  Grant type:            authorization_code
+  First endpoint:        /authorize
+  Token endpoint:        /token (redeem code)
+  API permission claim:  scp = SchoolERP.Access
+  User role claim:       roles = [Teacher], if assigned
+  Spring authorities:    SCOPE_SchoolERP.Access, ROLE_Teacher
+
+Client Credentials:
+  User present?          No
+  Grant type:            client_credentials
+  First endpoint:        /token
+  Token request scope:   api://BACKEND_CLIENT_ID/.default
+  API permission claim:  roles = [Student.Sync]
+  User role claim:       None
+  Spring authorities:    APP_Student.Sync
+
+Both tokens have the School ERP API as their audience. The API
+validates each token and applies distinct delegated-user versus
+application-only authorization rules.
+
+Security note: idtyp is optional in Entra access tokens. Configure it
+if relying on it for classification; reject tokens that cannot be
+classified safely. Do not authorize solely because a roles claim exists.
